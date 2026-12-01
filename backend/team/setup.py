@@ -43,15 +43,20 @@ SAMPLE_FILE = APP_ROOT / "samples" / "sample-run.json"
 APP_PATH = f"/api/apps/{APP_NAME}"
 
 
-def member_specs(agents_dir: Path = AGENTS_DIR) -> list[dict[str, str]]:
+def member_specs(agents_dir: Path = AGENTS_DIR, app_root: Path = APP_ROOT) -> list[dict[str, str]]:
     """The team's members, from ``agents/*.json``: ``{name, display_name, description}``. A description reads
-    ``<display name> · <what it does>``."""
+    ``<display name> · <what it does>``. The folder is reached from the app folder (*app_root*) without following a
+    link, and a link in it is not one of its members: none when the folder is a link or is on the way through one."""
     out = []
-    for path in sorted(Path(agents_dir).glob("*.json")):
-        if path.name.startswith(".") or path.is_symlink():  # a link in the app's folder is not one of its members
-            continue
-        desc = str(json.loads(safefs.read_text(Path(agents_dir), path)).get("description") or "")
-        out.append({"name": path.stem, "display_name": (desc.split(" · ")[0] or path.stem)[:60], "description": desc})
+    try:
+        found = [(parts[0], data) for parts, data, _mode in safefs.files(Path(agents_dir), src_base=Path(app_root))
+                 if len(parts) == 1 and parts[0].endswith(".json") and not parts[0].startswith(".")]
+    except (FileNotFoundError, safefs.UnsafePath):
+        return []
+    for name, data in found:
+        stem = name[: -len(".json")]
+        desc = str(json.loads(data.decode("utf-8")).get("description") or "")
+        out.append({"name": stem, "display_name": (desc.split(" · ")[0] or stem)[:60], "description": desc})
     return out
 
 
@@ -81,9 +86,12 @@ def _write_new(base: Path, path: Path, text: str) -> bool:
 
 class Setup:
     def __init__(self, svc: Any, *, home: Path | None = None, agents_dir: Path | None = None, knowledge_dir: Path | None = None,
-                 example_file: Path | None = None, sample_file: Path | None = None, kirocrew_bin: Any = None) -> None:
+                 example_file: Path | None = None, sample_file: Path | None = None, kirocrew_bin: Any = None,
+                 app_root: Path | None = None) -> None:
         self.svc = svc
         self.home = Path(home) if home else Path.home()
+        # the app folder: the member templates, the rule documents and the sample files are reached from it without following a link
+        self.app_root = Path(app_root) if app_root else APP_ROOT
         self.agents_dir = Path(agents_dir) if agents_dir else AGENTS_DIR
         self.knowledge_dir = Path(knowledge_dir) if knowledge_dir else KNOWLEDGE_DIR
         self.example_file = Path(example_file) if example_file else EXAMPLE_FILE
@@ -113,24 +121,29 @@ class Setup:
     def example(self) -> dict[str, Any]:
         """The example delivery the page offers to start: ``{requirement, team}``."""
         try:
-            data = json.loads(self.example_file.read_text(encoding="utf-8"))
+            data = json.loads(safefs.read_text(self.app_root, self.example_file))
         except (OSError, ValueError):
             return {"requirement": "", "team": "auto"}
         return {"requirement": str(data.get("requirement") or ""), "team": str(data.get("team") or "auto")}
 
     def sample_id(self) -> str:
         try:
-            return str(json.loads(self.sample_file.read_text(encoding="utf-8")).get("run", {}).get("id") or "")
+            return str(json.loads(safefs.read_text(self.app_root, self.sample_file)).get("run", {}).get("id") or "")
         except (OSError, ValueError, AttributeError):
             return ""
 
     def docs(self) -> list[Path]:
-        return sorted(p for p in self.knowledge_dir.rglob("*.md") if p.is_file() and not p.is_symlink()) if self.knowledge_dir.is_dir() else []
+        """The rule documents, reached from the app folder without following a link: none when the folder is a link."""
+        try:
+            return sorted(self.knowledge_dir.joinpath(*parts) for parts, _data, _mode in safefs.files(self.knowledge_dir, src_base=self.app_root)
+                          if parts[-1].endswith(".md"))
+        except OSError:
+            return []
 
     # ---- what exists -------------------------------------------------------------------------------------- #
 
     async def status(self) -> dict[str, Any]:
-        specs = member_specs(self.agents_dir)
+        specs = member_specs(self.agents_dir, self.app_root)
         names = [s["name"] for s in specs]
         problems: list[str] = []
 
@@ -181,7 +194,7 @@ class Setup:
                           "call": {"method": "POST", "path": "/api/workspaces",
                                    "body": {"name": WORKSPACE, "dir": str(self.workspace_dir)}}})
         missing = status["members"]["missing"]
-        for spec in member_specs(self.agents_dir):
+        for spec in member_specs(self.agents_dir, self.app_root):
             if missing is not None and spec["name"] not in missing:
                 continue
             steps.append({"id": f"member:{spec['name']}", "label": f"Add {spec['display_name']}",
@@ -209,14 +222,14 @@ class Setup:
             raise AppError("The `kirocrew` command was not found next to the gateway's Python or on PATH, so the templates "
                            "cannot name it. Run `python3 scripts/setup_plan.py --kirocrew-bin /path/to/kirocrew` in a terminal.",
                            "kirocrew_not_found", 500)
-        specs = member_specs(self.agents_dir)
+        specs = member_specs(self.agents_dir, self.app_root)
         if not specs:
             raise AppError("This copy of the app has no member templates (agents/)", "no_members", 500)
 
         def write() -> tuple[list[str], list[str]]:
             written, kept = [], []
             for s in specs:
-                text = template_text(safefs.read_text(self.agents_dir, self.agents_dir / f"{s['name']}.json"), s["name"], binary)
+                text = template_text(safefs.read_text(self.app_root, self.agents_dir / f"{s['name']}.json"), s["name"], binary)
                 (written if _write_new(self.kiro_agents_dir, self.kiro_agents_dir / f"{s['name']}{TEMPLATE_SUFFIX}.json", text)
                  else kept).append(s["name"])
             return written, kept
@@ -235,7 +248,7 @@ class Setup:
 
         def copy() -> int:
             n = 0
-            for parts, data, _mode in safefs.files(self.knowledge_dir):  # links in the app's folder are left out
+            for parts, data, _mode in safefs.files(self.knowledge_dir, src_base=self.app_root):  # from the app folder, links left out
                 target = self.rules_dir.joinpath(*parts)
                 n += _write_new(self.rules_dir.parent, target, data.decode("utf-8"))  # kept if the person edited it; a link at the rules folder is refused
             return n
@@ -267,7 +280,7 @@ class Setup:
         """Import the finished delivery that ships with the app, so the replay and the measured delivery in the CTO view
         have something real to show without a model run. Once only."""
         try:
-            data = json.loads(self.sample_file.read_text(encoding="utf-8"))
+            data = json.loads(safefs.read_text(self.app_root, self.sample_file))
         except (OSError, ValueError):
             raise AppError("This copy of the app has no sample delivery (samples/sample-run.json)", "no_sample", 500)
         run, events = data.get("run"), data.get("events")

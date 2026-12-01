@@ -118,7 +118,7 @@ def env(tmp_path):
     example.write_text(json.dumps({"requirement": "Build the page", "team": "auto"}), encoding="utf-8")
     sample, rid = sample_file(tmp_path, tmp_path / "recorded")
     svc.setup = setup_mod.Setup(svc, home=tmp_path / "home", agents_dir=agents_dir(tmp_path), knowledge_dir=knowledge_dir(tmp_path),
-                                example_file=example, sample_file=sample, kirocrew_bin="/opt/kc/bin/kirocrew")
+                                example_file=example, sample_file=sample, kirocrew_bin="/opt/kc/bin/kirocrew", app_root=tmp_path)
     return type("Env", (), {"svc": svc, "routes": routes, "gw": gw, "home": tmp_path / "home", "tmp": tmp_path, "sample_id": rid})
 
 

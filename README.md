@@ -134,7 +134,8 @@ Replay and the CTO view have something to show before you spend any model credit
 
 ### Requirements
 
-- Kiro Crew 0.13.0 or newer (the first release with the sandboxed spawn for app backends), on macOS or Linux. Windows is not supported.
+- Kiro Crew 0.14.0 or newer, on macOS or Linux. Windows is not supported. The sandboxed spawn for app backends came in 0.13.0;
+  from 0.14.0 a role session cannot rewrite the installed app's `app.json`, which keeps its `agentReadOnlyDirs` in force.
 - `git`, and Node 22 or newer: the company checks run with `node --test`.
 - The Kiro Crew members the team files name (for example `aidlc-product-agent`) on the Agents page. A role whose
   member is missing waits, unless the team file marks it `optional`. The setup (above) adds the 14 members; run by hand,
@@ -175,7 +176,11 @@ setup (the rule documents, the member templates), the folders it removes before 
 and its own records. None of them follows a link a role session could have put there (`backend/team/safefs.py`): a
 file is written beside itself under a name nobody can guess and renamed into place, a copy leaves links out, a folder
 is removed without following a link inside it, and a link on the way is refused. The JSON files the app reads back from
-a run's worktree are read the same way. The two data folders the app reads back, `runs/` (each run's record) and
+a run's worktree are read the same way. What a run copies or reads comes only from the project folder its request
+names (`source` in the start form) or from the app's own folders and files, reached from the app folder without
+following a link: the demo template, a team's starter and spec packs, the team file, the task template, the standards
+and roster files, and, for the setup, the rule documents and the member templates. A link at one of them, or on the
+way to it, is refused. The two data folders the app reads back, `runs/` (each run's record) and
 `state/` (the site it started, whose process a deploy stops, and the role sessions), are declared in
 `agentReadOnlyDirs`, so a role session can read them and write nothing there.
 
@@ -219,7 +224,7 @@ The data format, what each field means and how to replace the simulated history 
 | --- | --- | --- |
 | 1 Requirement | The team is chosen by the words in the requirement: every team file with a `scope` and without `"routable": false` matches when one of its `keywords` occurs; the lowest `priority` wins; with no match the `fallback` team runs. The start form may pick the run's model from the models Kiro Crew offers (`GET /models`); every role then uses it, a role with its own `model` included. One run at a time | `routing.route`, `service.create_run`, `service.models` |
 | 2 Team | The team file is validated (dependency order, keys, gates, paths inside the app). The task template, the company standards that match, the roster and the knowledge source are read. An optional role whose member is missing sits the run out | `team.check_team`, `standards.py`, `team.leave_out_unhired` |
-| 3 Repository | `~/workplace/agent-rd-team/runs/<run>/repo` starts from the team's `starter`, its `source` or `demo/target-template`; the requirement goes into the README; the `spec_pack` is overlaid, including its `tests/enterprise/` checks | `team._setup`, `gitwork.create_repo` |
+| 3 Repository | `~/workplace/agent-rd-team/runs/<run>/repo` starts from the project folder the run's request names (`source`), the team's `starter` or `demo/target-template`; the requirement goes into the README; the `spec_pack` is overlaid, including its `tests/enterprise/` checks | `team._setup`, `gitwork.create_repo` |
 | 4 Tick | Every 2 seconds the sessions are polled and each live run advances one step | `service.pulse`, `team.TeamRun.tick` |
 | 5 Start | A role starts when everything it depends on is merged and, where there is a human gate, approved. A deploy role waits for all checks to pass; a read-only reviewer waits for every writing role upstream. A writing role gets a worktree `wt/<role>` on branch `team/<run>/<role>` | `team._ready`, `team._start` |
 | 6 Task | The task template filled in with the role, its branch, the paths it may write, upstream outputs, matching standards, the role's `brief`, the approved work split, and the person's notes and decisions at the gates. A fix round continues the role's own session | `team._work_task`, `team._launch` |
@@ -256,7 +261,7 @@ Team level:
 | --- | --- |
 | `roles` | The roles; a role comes after the roles it depends on |
 | `scope`, `keywords`, `priority`, `fallback`, `routable` | Choosing the team by the words in the requirement |
-| `starter` / `source` / `needs_source` | Start from a project template / change an existing project / a project folder must be given |
+| `starter` / `needs_source` | Start from a project template / the team changes an existing project, whose folder the person gives when the run starts (a team file cannot name it: one with `source` is refused) |
 | `spec_pack` | Pack(s) overlaid on the run repository, with the company checks |
 | `standards`, `standards_always` | The company standards index; the standards that always apply |
 | `knowledge` `{source, data_dir}` | The Kiro Crew knowledge source name; where the data files are |

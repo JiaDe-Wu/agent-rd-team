@@ -14,7 +14,9 @@ goes through here:
 - A removal walks the folder by descriptor and removes a link as a link; a link at the folder itself is refused.
 
 Reads go through here too where a value read back could come from a link (the JSON files a run reads from its
-worktree, the lessons file): a link there reads as a file that cannot be used.
+worktree, the lessons file): a link there reads as a file that cannot be used. The app's own folders and files a run
+or the setup copies or reads (the demo template, a starter, the spec packs, the team file, the task template, the
+standards and roster files, the rule documents and the member templates) are reached from the app folder as *base*.
 """
 
 from __future__ import annotations
@@ -92,6 +94,16 @@ def check_dirs(base: Path, path: Path) -> None:
             pass
     except FileNotFoundError:
         pass
+
+
+def is_dir(base: Path, path: Path) -> bool:
+    """Whether *path* is a folder reached from *base* without following a link (False when it is not there); a link,
+    or something other than a folder, at *path* or on the way to it is refused (:class:`UnsafePath`)."""
+    try:
+        with _dir(base, _parts(base, path)):
+            return True
+    except FileNotFoundError:
+        return False
 
 
 def make_dirs(base: Path, path: Path) -> None:

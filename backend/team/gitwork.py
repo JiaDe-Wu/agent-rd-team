@@ -100,11 +100,13 @@ def with_requirement(readme: str, requirement: str, title: str | None = None) ->
     return "".join(lines[: start + 1]) + "\n" + requirement.strip() + "\n" + ("\n" + tail if tail else "")
 
 
-def _fresh_tree(template: Path, repo: Path, requirement: str, title: str | None = None, base: Path | None = None) -> None:
-    """*repo* as a copy of *template* (links in it left out), inside *base* (the folder the run's files belong to)."""
+def _fresh_tree(template: Path, repo: Path, requirement: str, title: str | None = None, base: Path | None = None,
+                src_base: Path | None = None) -> None:
+    """*repo* as a copy of *template* (links in it left out), inside *base* (the folder the run's files belong to).
+    *src_base*: *template* is reached from there without following a link (the app folder, for a folder of the app)."""
     base = Path(base) if base is not None else repo.parent
     safefs.remove_tree(base, repo)  # a half-made repo from an interrupted start
-    safefs.copy_tree(template, base, repo, skip=(".git", ".DS_Store", "node_modules"))
+    safefs.copy_tree(template, base, repo, skip=(".git", ".DS_Store", "node_modules"), src_base=src_base)
     readme = repo / "README.md"
     if requirement and safefs.lexists(base, readme):
         text = safefs.read_text(base, readme)
@@ -126,33 +128,37 @@ async def merge_base(cwd: Path | str, a: str, b: str) -> str:
 OVERLAY_PARTS = ("aidlc/official", "aidlc/knowledge", "tests/enterprise")
 
 
-def _overlay(repo: Path, pack: Path | list[Path] | None, base: Path | None = None) -> None:
+def _overlay(repo: Path, pack: Path | list[Path] | None, base: Path | None = None, src_base: Path | None = None) -> None:
     """The spec packs a team works by, into a repo that does not have them yet: each part (the official AI-DLC
-    agents, the company's knowledge, its checks) from the first pack that has it. Links in a pack are left out."""
+    agents, the company's knowledge, its checks) from the first pack that has it. Links in a pack are left out.
+    *src_base*: each pack is reached from there without following a link (the app folder; by default the pack itself)."""
     base = Path(base) if base is not None else repo.parent
     packs = [] if pack is None else [pack] if isinstance(pack, Path) else list(pack)
     for rel in OVERLAY_PARTS:
         dst = repo / rel
-        src = next((p for p in packs if (p / rel).is_dir()), None)
+        src = next((p for p in packs if safefs.is_dir(src_base if src_base is not None else p, p / rel)), None)
         if src is not None and not safefs.lexists(base, dst):
-            safefs.copy_tree(src / rel, base, dst, skip=(".DS_Store",), src_base=src)
+            safefs.copy_tree(src / rel, base, dst, skip=(".DS_Store",), src_base=src_base if src_base is not None else src)
 
 
 async def create_repo(template: Path, repo: Path, requirement: str, title: str, existing: bool = False,
-                      overlay: Path | list[Path] | None = None, keep_title: bool = False, base: Path | None = None) -> str:
+                      overlay: Path | list[Path] | None = None, keep_title: bool = False, base: Path | None = None,
+                      app_root: Path | None = None) -> str:
     """The run's repository from the demo template (what ``demo/new_target.sh`` does), or, when *existing*, from a
     copy of an existing project the team takes over (its README title is kept); returns the base commit.
     *keep_title*: a team's starter (a company template with the product's name) keeps its README title too.
     *base*: the folder the run's files belong to (the one that holds the app's work folder; by default the repo's
-    parent): nothing below it is reached through a link."""
+    parent): nothing below it is reached through a link. *app_root*: the app folder; the template (unless *existing*: the
+    project the run's request names) and the spec packs are reached from it without following a link."""
     base = Path(base) if base is not None else repo.parent
     if await asyncio.to_thread(safefs.lexists, base, repo / ".git"):
         rc, out, _ = await git(repo, "rev-parse", "--verify", "-q", "HEAD", ok=None)
         if rc == 0:
             return out.strip()
     await asyncio.to_thread(_fresh_tree, template, repo, requirement,
-                            title if requirement and not existing and not keep_title else None, base)
-    await asyncio.to_thread(_overlay, repo, overlay, base)
+                            title if requirement and not existing and not keep_title else None, base,
+                            None if existing else app_root)
+    await asyncio.to_thread(_overlay, repo, overlay, base, app_root)
     await git(repo, "init", "-q", "-b", "main")
     await asyncio.to_thread(safefs.append_text, base, repo / ".git" / "config", REPO_CONFIG)
     # info/exclude is shared by every worktree of the repo

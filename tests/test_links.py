@@ -75,7 +75,7 @@ def test_a_new_run_from_a_starter_with_a_link_to_a_file_outside_the_app_does_not
     async def go():
         mgr = FakeManager()
         deps = make_deps(tmp_path, mgr, FakeTests([]))
-        deps.template = starter
+        deps.template, deps.app_root = starter, tmp_path  # the starter is a folder of this test's app folder
         state = team_mod.new_state("r1006link", "Sell gift cards", team_mod.load_team(constants.TEAM_FILE),
                                    constants.TASK_TEMPLATE_FILE.read_text(encoding="utf-8"), tmp_path / "work", starter, time.time())
         run = team_mod.TeamRun(state, deps)
@@ -386,8 +386,8 @@ def test_the_setup_copies_no_link_from_the_apps_folder_and_writes_nothing_throug
             return {}
 
     svc = SimpleNamespace(sessions=SimpleNamespace(gw=Gw()))
-    s = setup_mod.Setup(svc, home=home, agents_dir=agents, knowledge_dir=kb, kirocrew_bin=lambda: "/usr/bin/true")
-    assert [m["name"] for m in setup_mod.member_specs(agents)] == ["aidlc-a"]
+    s = setup_mod.Setup(svc, home=home, agents_dir=agents, knowledge_dir=kb, kirocrew_bin=lambda: "/usr/bin/true", app_root=tmp_path / "app")
+    assert [m["name"] for m in setup_mod.member_specs(agents, tmp_path / "app")] == ["aidlc-a"]
     before = tree(tmp_path / "elsewhere")
     with pytest.raises(OSError):
         asyncio.run(s.add_knowledge())

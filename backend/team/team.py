@@ -108,10 +108,13 @@ class Deps:
     members: Callable[[str | None], set[str] | None] | None = None
     now: Callable[[], float] = time.time
     log: Any = field(default_factory=lambda: logging.getLogger(APP_NAME))
+    # the app folder: a starter, the spec packs and the demo template (``template``) are reached from it without following a link
+    app_root: Path = APP_ROOT
 
 
-def load_team(path: Path) -> dict[str, Any]:
-    return check_team(json.loads(Path(path).read_text(encoding="utf-8")))
+def load_team(path: Path, base: Path = APP_ROOT) -> dict[str, Any]:
+    """A team file, read from the app folder (*base*) without following a link, validated."""
+    return check_team(json.loads(safefs.read_text(Path(base), Path(path))))
 
 
 def check_team(team: Any) -> dict[str, Any]:
@@ -119,6 +122,8 @@ def check_team(team: Any) -> dict[str, Any]:
     roles = team.get("roles") if isinstance(team, dict) else None
     if not isinstance(roles, list) or not roles:
         raise ValueError("team.json has no roles")
+    if "source" in team:  # a team file is in the app's folder, which a role session can write: it never names what a run copies
+        raise ValueError("team.json: source is not read from a team file; set needs_source and give the project folder when the run starts")
     keys = [r.get("key") for r in roles]
     if len(set(keys)) != len(keys) or not all(isinstance(k, str) and re.fullmatch(r"[a-z][a-z0-9-]{0,23}", k) for k in keys):
         raise ValueError("A role key in team.json is invalid")
@@ -273,13 +278,15 @@ def gist(text: str) -> str | None:
 
 
 
-def title_of(requirement: str, template: Path) -> str:
-    """The first line of the requirement, else the template README's title."""
+def title_of(requirement: str, template: Path, base: Path | None = None) -> str:
+    """The first line of the requirement, else the template README's title, read from *base* without following a link
+    (by default *template* itself)."""
     for line in (requirement or "").splitlines():
         if line.strip().lstrip("#").strip():
             return line.strip().lstrip("#").strip()[:40]
     try:
-        heads = [ln[2:].strip() for ln in safefs.read_text(template, template / "README.md").splitlines() if ln.startswith("# ")]
+        heads = [ln[2:].strip() for ln in safefs.read_text(Path(base) if base is not None else template, template / "README.md").splitlines()
+                 if ln.startswith("# ")]
     except (OSError, ValueError):
         heads = []
     return (heads[0] if heads else "Untitled run")[:40]
@@ -300,10 +307,12 @@ def _lane() -> dict[str, Any]:
 
 
 def new_state(rid: str, requirement: str, team: dict[str, Any], task_template: str, work_root: Path, template: Path,
-              now: float, source: Path | None = None) -> dict[str, Any]:
+              now: float, source: Path | None = None, app_root: Path = APP_ROOT) -> dict[str, Any]:
+    """*source*: the project the run's request names; *template*: a folder of the app (*app_root*)."""
     root = Path(work_root) / "runs" / rid
+    title = title_of(requirement, Path(source)) if source else title_of(requirement, template, app_root)
     return {
-        "version": 1, "id": rid, "title": title_of(requirement, Path(source) if source else template),
+        "version": 1, "id": rid, "title": title,
         "requirement": requirement or "", "source": str(source) if source else None,
         "status": "starting", "started_at": now, "ended_at": None, "repo": str(root / "repo"), "base": None,
         "branch": f"team/{rid}/run", "run_wt": str(root / "wt" / "_run"), "team": team, "task_template": task_template,
@@ -473,11 +482,12 @@ class TeamRun:
         try:
             source = s.get("source")
             starter = self.team.get("starter")  # a folder of the app (starters/<name>/): the company template
-            template = Path(source) if source else APP_ROOT / starter if starter else self.d.template
-            packs = [APP_ROOT / p for p in spec_packs(self.team)]  # laid into the repo where missing
+            app = self.d.app_root  # the starter, the spec packs and the demo template are reached from it without following a link
+            template = Path(source) if source else app / starter if starter else self.d.template
+            packs = [app / p for p in spec_packs(self.team)]  # laid into the repo where missing
             base = await gitwork.create_repo(template, Path(s["repo"]), s["requirement"], s["title"],
                                              existing=bool(source), overlay=packs or None,
-                                             keep_title=bool(starter and not source), base=self.files_base())
+                                             keep_title=bool(starter and not source), base=self.files_base(), app_root=app)
             await gitwork.add_worktree(Path(s["repo"]), Path(s["run_wt"]), s["branch"], base, base=self.files_base())
         except Exception as exc:  # noqa: BLE001
             self._end("failed", f"Run failed: could not set up the repository: {exc}")
@@ -883,7 +893,7 @@ class TeamRun:
             return
         own = self.team.get("ownership")
         if own and own.get("from") == key and lane["attempt"] < self.max_attempts(key):
-            err = ownership_problem(wt / own["file"], [k for k in self.order if self.roles[k].get("writable_from")])
+            err = ownership_problem(wt / own["file"], [k for k in self.order if self.roles[k].get("writable_from")], base=wt)
             if err:  # the team cannot be dispatched from a wrong ownership file: it goes back before it is merged
                 self.emit("bounce", f"The assignment file is wrong, sent back to {self.title(key)}: {err}", role=key, frm="run", to=key)
                 await self._start(key, "revise", self.d.manager(), review=f"The assignment file `{own['file']}` you wrote cannot be used: {err}. "

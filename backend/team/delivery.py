@@ -12,6 +12,8 @@ import zlib
 from pathlib import Path
 from typing import Any
 
+from . import safefs
+
 # The values are English words, shown as they are (the UI types and the CTO data match them).
 KINDS = ("New app", "New feature", "Fix")
 SIZES = ("Small", "Medium", "Large")
@@ -120,7 +122,7 @@ def _defaults_by_name(team_dir: Path) -> dict[str, Any]:
         found: dict[str, Any] = {}
         for p in team_dir.glob("team*.json"):
             try:
-                t = json.loads(p.read_text(encoding="utf-8"))
+                t = json.loads(safefs.read_text(team_dir.parent, p))  # from the app folder, no link followed
             except (OSError, ValueError):
                 continue
             if isinstance(t, dict) and t.get("name") and isinstance(t.get("delivery_defaults"), dict):

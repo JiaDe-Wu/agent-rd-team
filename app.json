@@ -1,6 +1,6 @@
 {
   "name": "agent-rd-team",
-  "version": "0.13.0",
+  "version": "0.14.0",
   "displayName": "Agent R&D Team",
   "description": "An AI-DLC agent team for Kiro Crew that works from your company's rules. Give it a requirement: role sessions build it in parallel git worktrees, the app runs your company checks itself, a person decides at the gates, and it deploys locally. It comes with an English example company, a one-click setup, and a real sample delivery you can replay before you spend any model credits.",
   "author": "JiaDe-Wu",
@@ -49,7 +49,7 @@
       "url": "https://github.com/aws-samples/sample-ai-for-software-engineering-on-aws"
     }
   ],
-  "minKiroCrewVersion": "0.13.0",
+  "minKiroCrewVersion": "0.14.0",
   "dependencies": {
     "commands": [
       "git",

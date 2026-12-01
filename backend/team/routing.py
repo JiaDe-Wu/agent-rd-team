@@ -14,6 +14,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+from . import safefs
 from .constants import TEAM_DIR
 
 ROSTER = ("aidlc-product-agent", "aidlc-design-agent", "aidlc-architect-agent", "aidlc-quality-agent",
@@ -35,12 +36,13 @@ def _hit(word: str, text: str) -> bool:
 
 def roster_of(team: dict[str, Any], team_dir: Path = TEAM_DIR) -> list[dict[str, str]] | None:
     """The company's whole team a team file draws from (``roster``: a ``roster-*.json`` under team/), in its order:
-    who could take part, so the page can show who was picked and who sits this one out. None: the team has none."""
+    who could take part, so the page can show who was picked and who sits this one out. None: the team has none.
+    Read from the app folder (the one above *team_dir*) without following a link."""
     name = team.get("roster")
     if not isinstance(name, str) or not re.fullmatch(r"roster-[\w-]+\.json", name):
         return None
     try:
-        people = json.loads((Path(team_dir) / name).read_text(encoding="utf-8")).get("people")
+        people = json.loads(safefs.read_text(Path(team_dir).parent, Path(team_dir) / name)).get("people")
     except (OSError, ValueError, AttributeError):
         return None
     out = [{"key": str(p["key"]), "title": str(p.get("title") or p["key"]), "member": str(p.get("member") or ""),
@@ -53,7 +55,7 @@ def teams(team_dir: Path = TEAM_DIR) -> list[dict[str, Any]]:
     out = []
     for path in sorted(Path(team_dir).glob("team-*.json")):
         try:
-            t = json.loads(path.read_text(encoding="utf-8"))
+            t = json.loads(safefs.read_text(Path(team_dir).parent, path))
         except (OSError, ValueError):
             continue
         if not isinstance(t, dict) or not t.get("scope"):
@@ -68,7 +70,8 @@ def teams(team_dir: Path = TEAM_DIR) -> list[dict[str, Any]]:
             "priority": int(t.get("priority", 100)), "fallback": bool(t.get("fallback")),
             "routable": t.get("routable", True) is not False,
             "official_stages": t.get("official_stages"),
-            "needs_source": bool(t.get("needs_source")), "starter": t.get("starter"), "source": t.get("source") or None,
+            "needs_source": bool(t.get("needs_source")), "starter": t.get("starter"),
+            "source": None,  # a run copies only the project its request names: a team file names none (check_team refuses one)
             "roles": [{"key": r.get("key"), "title": r.get("title"), "phase": r.get("phase") or "",
                        "stage": r.get("stage") or "", "aidlc_agent": r.get("aidlc_agent") or "",
                        "member": r.get("member") or "", "icon": r.get("icon") or r.get("key"),

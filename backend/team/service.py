@@ -263,23 +263,19 @@ class Service:
             active = [r.rid for r in self.runs.values() if not r.ended]
             if active:
                 raise AppError(f"A run is already going ({active[0]}); stop it first", "run_active", 409)
-            src = Path(source).expanduser() if source else None
+            src = Path(source).expanduser() if source else None  # what a run copies: only the project its request names
             if src is not None and not src.is_dir():
                 raise AppError(f"The project directory to take over does not exist: {source}", "bad_source")
             team_file = TEAM_DIR / team_name if team_name else TEAM_FILE
             try:
-                team = await asyncio.to_thread(load_team, team_file)
+                team = await asyncio.to_thread(load_team, team_file, APP_ROOT)
                 tmpl_name = team.get("task_template")  # a team file may bring its own task template (an .md under team/)
                 if tmpl_name is not None and (not isinstance(tmpl_name, str) or not re.fullmatch(r"[\w-]+\.md", tmpl_name)):
                     raise ValueError(f"task_template must be the name of an .md file under team/: {tmpl_name}")
                 tmpl_file = TEAM_DIR / tmpl_name if tmpl_name else TASK_TEMPLATE_FILE
-                template = await asyncio.to_thread(tmpl_file.read_text, encoding="utf-8")
+                template = await asyncio.to_thread(safefs.read_text, APP_ROOT, tmpl_file)  # from the app folder, no link followed
             except (OSError, ValueError) as exc:
                 raise AppError(f"Cannot read the team configuration: {exc}", "bad_team", 500)
-            if src is None and isinstance(team.get("source"), str):  # the team works on the customer's own repository
-                src = Path(team["source"]).expanduser()
-                if not src.is_dir():
-                    raise AppError(f"The project this team works on is not on this computer: {team['source']}", "bad_source")
             if team.get("needs_source") and src is None:
                 raise AppError("This team works on an existing project: give the project directory (source) first", "needs_source")
             if model:
@@ -287,7 +283,7 @@ class Service:
                         "roles": [{**r, "model": model} if r.get("model") else r for r in team["roles"]]}
             rid = new_rid(self.runs)
             state = new_state(rid, requirement, team, template, self.work_root, self._deps.template, self._deps.now(),
-                              source=src)
+                              source=src, app_root=self._deps.app_root)
             state["standards"] = standards_mod.match(requirement, team)
             state["lessons_file"] = str(self.work_root / "lessons.json")
             try:  # what earlier deliveries left: every role of this run reads the same cards
@@ -508,10 +504,17 @@ class Service:
         """Deploy execution for a deploy role: the port and health path from the role's ``deploy/local.json`` (else the team's
         defaults), the service started on 127.0.0.1 from the run worktree, healthy only when the path answers 200."""
         cfg: dict[str, Any] = {}
-        path = wt / "deploy" / "local.json"
-        if path.is_file():
+        try:  # from the run's worktree, without following a link a role put there
+            text: str | None = await asyncio.to_thread(safefs.read_text, wt, wt / "deploy" / "local.json")
+        except FileNotFoundError:
+            text = None
+        except OSError as exc:
+            return {"ok": False, "error": f"deploy/local.json cannot be read (a link, or not a file): {exc}"[:300]}
+        except ValueError as exc:
+            return {"ok": False, "error": f"deploy/local.json is not valid JSON: {exc}"[:300]}
+        if text is not None:
             try:
-                cfg = json.loads(await asyncio.to_thread(path.read_text, encoding="utf-8"))
+                cfg = json.loads(text)
             except ValueError as exc:
                 return {"ok": False, "error": f"deploy/local.json is not valid JSON: {exc}"}
         elif spec.get("config_required", True):
@@ -545,7 +548,7 @@ class Service:
         out["crew"] = {"members": sorted(names) if names is not None else None, "error": self.crew.get("error") or ""}
         if pick:
             try:
-                full = load_team(TEAM_DIR / pick["file"])
+                full = load_team(TEAM_DIR / pick["file"], APP_ROOT)
             except (OSError, ValueError):
                 full = {}
             out["standards"] = standards_mod.match(requirement, full)
