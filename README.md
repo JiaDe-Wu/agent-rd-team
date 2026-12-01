@@ -169,6 +169,16 @@ command, that step stops and says so; the app does not run it another way. A `gi
 way (measured on Ubuntu 22.04: 160 ms against 2 ms for `git rev-parse`). `backend/team/sandbox.py` is the one place
 that starts them, and a test fails if another place in `backend/` starts a command.
 
+The app's own file steps run in its process too: the records it writes into a run (the decisions made at the gates, the
+lessons kept), the copies it makes for a new run (the starter or the project it takes over, the spec packs) and for the
+setup (the rule documents, the member templates), the folders it removes before it makes them again, `lessons.json`
+and its own records. None of them follows a link a role session could have put there (`backend/team/safefs.py`): a
+file is written beside itself under a name nobody can guess and renamed into place, a copy leaves links out, a folder
+is removed without following a link inside it, and a link on the way is refused. The JSON files the app reads back from
+a run's worktree are read the same way. The two data folders the app reads back, `runs/` (each run's record) and
+`state/` (the site it started, whose process a deploy stops, and the role sessions), are declared in
+`agentReadOnlyDirs`, so a role session can read them and write nothing there.
+
 ### Lessons
 
 The last role, **Lessons**, lists what the delivery taught and asks you which of it to keep: a multiple-choice
@@ -225,7 +235,7 @@ The data format, what each field means and how to replace the simulated history 
 | Path | What it is |
 | --- | --- |
 | `app.json` | Kiro Crew app manifest |
-| `backend/` | The orchestrator: `team/team.py` (one run's state machine and the tasks), `team/service.py` (all runs, the tick, gates, sign-off, deploy), `team/routing.py`, `team/standards.py`, `team/checks.py`, `team/gitwork.py`, `team/sandbox.py` (the one place that starts a command), `team/sessions.py`, `team/board.py`, `team/cto.py`, `team/delivery.py` |
+| `backend/` | The orchestrator: `team/team.py` (one run's state machine and the tasks), `team/service.py` (all runs, the tick, gates, sign-off, deploy), `team/routing.py`, `team/standards.py`, `team/checks.py`, `team/gitwork.py`, `team/sandbox.py` (the one place that starts a command), `team/safefs.py` (file steps that never follow a link), `team/sessions.py`, `team/board.py`, `team/cto.py`, `team/delivery.py` |
 | `ui/src/` | The page: `main.tsx`, `AppBar.tsx`, `board/` (team board), `cto/` (CTO view and delivery detail) |
 | `ui/preview/` | The preview page on sample data, without Kiro Crew; built into `docs/preview.html` |
 | `team/` | Team files `team*.json`, the roster, task templates |
@@ -292,6 +302,8 @@ gates is kept as knowledge the next run reads. What exists today is narrower:
 python3 -m pytest -q                 # backend tests: Python 3.10+ and pytest; Kiro Crew's sandbox SDK is a stand-in
 # the same tests in the host's real sandbox (Kiro Crew 0.13.0+ source on PYTHONPATH):
 AGENT_RD_TEAM_REAL_SANDBOX=1 PYTHONPATH=/path/to/KiroCrew/src python3 -m pytest -q
+# and, with the app installed in a Kiro Crew data home, that a sandboxed process cannot write its runs/ and state/:
+AGENT_RD_TEAM_REAL_SANDBOX=1 KIROCREW_HOME=/path/to/home/.kiro/crew PYTHONPATH=/path/to/KiroCrew/src python3 -m pytest -q tests/test_links.py
 (cd ui && npm ci && npm run check)   # UI: type check, component tests, build
 ```
 

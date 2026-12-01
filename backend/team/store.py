@@ -1,7 +1,8 @@
 """Each run on disk: ``runs/<rid>/run.json`` (its whole state, replaced atomically) and ``events.jsonl`` (appended).
 
 Both are written together, off the event loop; events go first, so a crash in between leaves events whose ``seq``
-is ahead of run.json, which ``load_all`` reconciles.
+is ahead of run.json, which ``load_all`` reconciles. Neither write follows a link (``safefs``), and ``runs/`` is one of
+the folders app.json declares in ``agentReadOnlyDirs``, so a role session cannot write it at all.
 """
 
 from __future__ import annotations
@@ -11,6 +12,8 @@ import os
 import re
 from pathlib import Path
 from typing import Any
+
+from . import safefs
 
 RID_RE = re.compile(r"^r[0-9a-z]{4,24}$")
 
@@ -24,13 +27,15 @@ class Store:
         if not RID_RE.match(rid):
             raise ValueError(f"bad run id {rid!r}")
         d = self.root / rid
-        d.mkdir(parents=True, exist_ok=True)
         if event_lines:
-            with (d / "events.jsonl").open("a", encoding="utf-8") as fh:
-                fh.write("".join(event_lines))
-        tmp = d / f".run.json.{os.getpid()}.tmp"
-        tmp.write_text(state_text, encoding="utf-8")
-        os.replace(tmp, d / "run.json")
+            safefs.append_text(self.root, d / "events.jsonl", "".join(event_lines))
+        safefs.write_text(self.root, d / "run.json", state_text)
+
+    def drop_events(self, rid: str) -> None:
+        """The run's events.jsonl removed (a link there goes as a link). Blocking: call it in a thread."""
+        if not RID_RE.match(rid):
+            raise ValueError(f"bad run id {rid!r}")
+        safefs.unlink(self.root, self.root / rid / "events.jsonl")
 
     def load_all(self, keep: int = 200) -> list[tuple[dict[str, Any], list[dict[str, Any]]]]:
         """Every readable run with its latest *keep* events. Blocking: call it in a thread."""

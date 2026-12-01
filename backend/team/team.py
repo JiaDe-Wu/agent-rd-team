@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
-from . import checks, gitwork
+from . import checks, gitwork, safefs
 from . import delivery as delivery_mod
 from . import lessons as lessons_mod
 from . import standards as standards_mod
@@ -179,10 +179,11 @@ def ok_glob(g: Any) -> bool:
             and g.strip("*/") != "")
 
 
-def ownership_problem(path: Path, dynamic: list[str]) -> str | None:
-    """What is wrong with the ownership file the team reads its directories from (None: it can be used)."""
+def ownership_problem(path: Path, dynamic: list[str], base: Path | None = None) -> str | None:
+    """What is wrong with the ownership file the team reads its directories from (None: it can be used). It is read
+    without following a link below *base* (the run's worktree; by default the file's own folder)."""
     try:
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        data = json.loads(safefs.read_text(Path(base) if base is not None else Path(path).parent, Path(path)))
     except FileNotFoundError:
         return "The file does not exist"
     except (OSError, ValueError) as exc:
@@ -278,8 +279,8 @@ def title_of(requirement: str, template: Path) -> str:
         if line.strip().lstrip("#").strip():
             return line.strip().lstrip("#").strip()[:40]
     try:
-        heads = [ln[2:].strip() for ln in (template / "README.md").read_text(encoding="utf-8").splitlines() if ln.startswith("# ")]
-    except OSError:
+        heads = [ln[2:].strip() for ln in safefs.read_text(template, template / "README.md").splitlines() if ln.startswith("# ")]
+    except (OSError, ValueError):
         heads = []
     return (heads[0] if heads else "Untitled run")[:40]
 
@@ -379,6 +380,17 @@ class TeamRun:
     def ended(self) -> bool:
         return self.s["status"] in ENDED
 
+    def files_base(self) -> Path:
+        """The folder the run's files belong to: the one that holds the app's work folder (``~/workplace``; the repo is
+        ``<work folder>/runs/<rid>/repo``). The backend writes, copies and removes below it without following a link
+        (``safefs``), so the work folder itself, ``runs/<rid>``, ``wt/`` and each worktree must be real folders."""
+        return Path(self.s["repo"]).parents[3]
+
+    def _read_json(self, rel: str) -> Any:
+        """A JSON file a role left in the run's worktree, read without following a link (OSError or ValueError)."""
+        run_wt = Path(self.s["run_wt"])
+        return json.loads(safefs.read_text(run_wt, run_wt / rel, limit=2_000_000))
+
     def lane(self, key: str) -> dict[str, Any]:
         return self.s["lanes"][key]
 
@@ -432,8 +444,17 @@ class TeamRun:
             self._head = await gitwork.head(Path(self.s["run_wt"]))
         return self._head
 
+    def _check_folders(self) -> None:
+        """The run's repo and worktrees are still real folders below the work folder: a link a role put in place of
+        one (or of ``wt/``) is refused here, before git or a write reaches its target."""
+        lanes = self.s.get("lanes") or {}
+        for p in [self.s["repo"], self.s["run_wt"], *(lane.get("worktree") for lane in lanes.values())]:
+            if p:
+                safefs.check_dirs(self.files_base(), Path(p))
+
     async def _advance(self) -> None:
         self._head = None
+        await asyncio.to_thread(self._check_folders)
         if self.s["base"] is None:
             await self._setup()
         mgr = self.d.manager()
@@ -456,8 +477,8 @@ class TeamRun:
             packs = [APP_ROOT / p for p in spec_packs(self.team)]  # laid into the repo where missing
             base = await gitwork.create_repo(template, Path(s["repo"]), s["requirement"], s["title"],
                                              existing=bool(source), overlay=packs or None,
-                                             keep_title=bool(starter and not source))
-            await gitwork.add_worktree(Path(s["repo"]), Path(s["run_wt"]), s["branch"], base)
+                                             keep_title=bool(starter and not source), base=self.files_base())
+            await gitwork.add_worktree(Path(s["repo"]), Path(s["run_wt"]), s["branch"], base, base=self.files_base())
         except Exception as exc:  # noqa: BLE001
             self._end("failed", f"Run failed: could not set up the repository: {exc}")
             return
@@ -558,7 +579,7 @@ class TeamRun:
             run_head = await self.run_head()
             if role["writable"]:
                 wt, branch = Path(s["repo"]).parent / "wt" / key, f"team/{self.rid}/{key}"
-                if await gitwork.add_worktree(Path(s["repo"]), wt, branch, run_head):
+                if await gitwork.add_worktree(Path(s["repo"]), wt, branch, run_head, base=self.files_base()):
                     fork = run_head
                 else:  # made before a restart: where it branched off
                     fork = await gitwork.merge_base(run_wt, branch, "HEAD")
@@ -567,7 +588,7 @@ class TeamRun:
                 # tester beside it) neither change what it reads nor count as its writes
                 await gitwork.reset_clean(run_wt)
                 wt, branch = Path(s["repo"]).parent / "wt" / key, f"team/{self.rid}/{key}"
-                if not await gitwork.add_worktree(Path(s["repo"]), wt, branch, run_head):
+                if not await gitwork.add_worktree(Path(s["repo"]), wt, branch, run_head, base=self.files_base()):
                     await gitwork.git(wt, "reset", "-q", "--hard", run_head)
                 lane.update(worktree=str(wt), branch=branch, fork=run_head, base_fork=run_head)
             lane["started_at"] = now
@@ -1043,12 +1064,12 @@ class TeamRun:
             return
         dynamic = [k for k in self.order if self.roles[k].get("writable_from")]
         path = Path(s["run_wt"]) / own["file"]
-        err = ownership_problem(path, dynamic)
+        err = ownership_problem(path, dynamic, base=Path(s["run_wt"]))
         if err:
             s["ownership"] = {"error": err}
             await self.stop(status="failed", text=f"Run failed: the assignment file {own['file']} cannot be used: {err}")
             return
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = self._read_json(own["file"])
         now, assigned = self.d.now(), {}
         for k in dynamic:
             globs = [g for g in (data["roles"].get(k) or []) if ok_glob(g)]
@@ -1168,9 +1189,8 @@ class TeamRun:
         branch). Lines for the team's own members are kept (40 characters at most) and become their assignments on
         the board and in their tasks once a person approves the gate; anything else is ignored. No file, or a wrong
         one: the team file's assignments stand."""
-        path = Path(self.s["run_wt"]) / rel
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
+            data = self._read_json(rel)
         except (OSError, ValueError):
             self.emit("plan", f"{self.title(key)} proposed no assignment ({rel}); work goes out as the team configuration says", role=key)
             return
@@ -1189,7 +1209,7 @@ class TeamRun:
         """Delivery tag: the gated role's proposal (``{name, kind, size, line, why}``, a JSON file in the run branch), shown at
         its gate for the person to confirm. No file, or a wrong one: the team file's defaults stand."""
         try:
-            data = json.loads((Path(self.s["run_wt"]) / rel).read_text(encoding="utf-8"))
+            data = self._read_json(rel)
         except (OSError, ValueError):
             data = None
         if not isinstance(data, dict):
@@ -1204,7 +1224,7 @@ class TeamRun:
         why}]}``, a JSON file in the run branch), each answered at its gate by picking an option (or writing another).
         No file, or a wrong one: none, the person writes what they decide in the note."""
         try:
-            data = json.loads((Path(self.s["run_wt"]) / rel).read_text(encoding="utf-8"))
+            data = self._read_json(rel)
         except (OSError, ValueError):
             data = None
         rows = data.get("questions") if isinstance(data, dict) else data
@@ -1301,10 +1321,8 @@ class TeamRun:
                 lines.append(f"- Decision {a['id']} \"{a['q']}\": {pick}" + (" (differs from the recommendation)" if a["differs"] else ""))
             lines.append("")
         run_wt = Path(self.s["run_wt"])
-        try:
-            path = run_wt / DECISIONS_FILE
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+        try:  # a role may have committed a link here: it is replaced by the file, and its target is left alone
+            await asyncio.to_thread(safefs.write_text, self.files_base(), run_wt / DECISIONS_FILE, "\n".join(lines).rstrip() + "\n")
             await gitwork.git(run_wt, "add", "--", DECISIONS_FILE)
             await gitwork.git(run_wt, "commit", "-q", "-m", "[run] Decisions made by people at the gates", "--", DECISIONS_FILE, ok=(0, 1))
             self._head = None
@@ -1339,10 +1357,8 @@ class TeamRun:
         if problem:
             lines.append(f"- {problem}")
         run_wt = Path(self.s["run_wt"])
-        try:
-            target = run_wt / KNOWLEDGE_FILE
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        try:  # as the decisions file: never through a link
+            await asyncio.to_thread(safefs.write_text, self.files_base(), run_wt / KNOWLEDGE_FILE, "\n".join(lines) + "\n")
             await gitwork.git(run_wt, "add", "--", KNOWLEDGE_FILE)
             await gitwork.git(run_wt, "commit", "-q", "-m", "[run] Lessons", "--", KNOWLEDGE_FILE, ok=(0, 1))
             self._head = None

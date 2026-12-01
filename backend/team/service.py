@@ -4,6 +4,7 @@ Built by ``register_routes`` (no I/O), started by ``on_startup``, stopped by ``o
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import re
@@ -11,7 +12,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from . import board, checks, cto as cto_mod, outputs, routing
+from . import board, checks, cto as cto_mod, outputs, routing, safefs
 from . import lessons as lessons_mod
 from . import standards as standards_mod
 from . import store as store_mod
@@ -32,6 +33,32 @@ _SECRETS = re.compile(r"(?i)((?:password|passwd|secret|token|api[_-]?key|authori
                       r"|AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}")
 
 
+# Folders of the data dir that app.json declares in agentReadOnlyDirs: a role session can read them and write nothing
+# there. runs/ holds each run's run.json and events.jsonl; state/ holds site.json (whose process a deploy stops) and
+# sessions.json.
+RUNS_DIR, STATE_DIR = "runs", "state"
+MOVED_TO_STATE = ("sessions.json",)  # kept in the data dir itself up to app version 0.12.0; site.json there is never read again
+
+
+def move_state(data_dir: Path) -> None:
+    """The files the app kept in the data dir itself up to version 0.12.0, into state/ (blocking). A sessions.json is moved
+    when state/ has none (read without following a link); a site.json is removed, not read: it was writable by the
+    role sessions, so the process it names is not one this app may stop."""
+    state = data_dir / STATE_DIR
+    safefs.make_dirs(data_dir, state)
+    for name in MOVED_TO_STATE:
+        old, new = data_dir / name, state / name
+        try:
+            if safefs.lexists(data_dir, old) and not safefs.lexists(data_dir, new):
+                safefs.write_text(data_dir, new, safefs.read_text(data_dir, old))
+        except (OSError, ValueError):
+            pass
+        with contextlib.suppress(OSError):
+            safefs.unlink(data_dir, old)
+    with contextlib.suppress(OSError):
+        safefs.unlink(data_dir, data_dir / "site.json")
+
+
 def basic_scrub(text: str) -> str:
     return _SECRETS.sub(lambda m: (m.group(1) or "") + "[redacted]", text)
 
@@ -50,14 +77,14 @@ class Service:
         self.runs: dict[str, TeamRun] = {}
         self.work_root = Path(work_root) if work_root else WORK_ROOT
         self.tick_s = tick_s
-        self.site = Site(scrub=self.scrub, state_file=self.data_dir / "site.json")
+        self.site = Site(scrub=self.scrub, state_file=self.data_dir / STATE_DIR / "site.json")
         self._opener = opener or _open_on_this_mac
         # every role's agent is a Kiro Crew chat session, opened through the gateway's chat API
         self.sessions = sessions or SessionManager(Gateway(self.name, APP_ROOT / ".app_secret", token_source=self._ctx_token), app=self.name,
-                                                   state_file=self.data_dir / "sessions.json", log=self.log,
+                                                   state_file=self.data_dir / STATE_DIR / "sessions.json", log=self.log,
                                                    scrub=self.scrub)
         self._agents = manager if manager is not None else self.sessions
-        self._deps = Deps(store=Store(self.data_dir / "runs"), manager=self.manager,
+        self._deps = Deps(store=Store(self.data_dir / RUNS_DIR), manager=self.manager,
                           run_tests=run_tests or checks.run_tests, template=Path(template or TARGET_TEMPLATE),
                           scrub=self.scrub, now=now, log=self.log, deploy=self._deploy, members=self.member_names)
         self._loop: asyncio.Task[None] | None = None
@@ -97,6 +124,7 @@ class Service:
         if self.started:
             return
         self.data_dir.mkdir(parents=True, exist_ok=True)
+        await asyncio.to_thread(move_state, self.data_dir)
         for state, events in await asyncio.to_thread(self._deps.store.load_all):
             try:
                 self.runs[state["id"]] = TeamRun(state, self._deps, events)
@@ -376,7 +404,7 @@ class Service:
             state["seq"] = max(int(state.get("seq") or 0), int(events[-1].get("seq") or 0))
         lines = [json.dumps(e, ensure_ascii=False) + "\n" for e in events]
         if rid in self.runs:  # replacing an imported run: its events are written again from the start (write appends)
-            await asyncio.to_thread((self.data_dir / "runs" / rid / "events.jsonl").unlink, missing_ok=True)
+            await asyncio.to_thread(self._deps.store.drop_events, rid)
         await asyncio.to_thread(self._deps.store.write, rid, json.dumps(state, ensure_ascii=False), lines)
         try:
             self.runs[rid] = TeamRun(state, self._deps, events[-200:])
@@ -429,7 +457,7 @@ class Service:
     async def events(self, rid: str) -> dict[str, Any]:
         """Every event of a run, for the replay (the board carries only the latest ones)."""
         run = self._run(rid)
-        evs = await asyncio.to_thread(store_mod.all_events, self.data_dir / "runs" / run.rid / "events.jsonl")
+        evs = await asyncio.to_thread(store_mod.all_events, self.data_dir / RUNS_DIR / run.rid / "events.jsonl")
         return {"run": run.rid, "events": [{**e, "text": self.scrub(str(e.get("text", "")))} for e in evs]}
 
     async def role_output(self, rid: str, role: str) -> dict[str, Any]:
@@ -545,7 +573,7 @@ class Service:
         seq = int(run.s.get("seq") or 0)
         got = self._events_cache.get(run.rid)
         if got is None or got[0] != seq:
-            got = (seq, store_mod.all_events(self.data_dir / "runs" / run.rid / "events.jsonl"))
+            got = (seq, store_mod.all_events(self.data_dir / RUNS_DIR / run.rid / "events.jsonl"))
             self._events_cache[run.rid] = got
         return got[1]
 

@@ -9,12 +9,11 @@ import asyncio
 import functools
 import os
 import re
-import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
 
-from . import sandbox
+from . import safefs, sandbox
 from .constants import GIT_BIN
 
 AUTHOR = ("agent-rd-team", "team@localhost")
@@ -101,13 +100,15 @@ def with_requirement(readme: str, requirement: str, title: str | None = None) ->
     return "".join(lines[: start + 1]) + "\n" + requirement.strip() + "\n" + ("\n" + tail if tail else "")
 
 
-def _fresh_tree(template: Path, repo: Path, requirement: str, title: str | None = None) -> None:
-    if repo.exists():
-        shutil.rmtree(repo)  # a half-made repo from an interrupted start
-    shutil.copytree(template, repo, ignore=shutil.ignore_patterns(".git", ".DS_Store", "node_modules"))
+def _fresh_tree(template: Path, repo: Path, requirement: str, title: str | None = None, base: Path | None = None) -> None:
+    """*repo* as a copy of *template* (links in it left out), inside *base* (the folder the run's files belong to)."""
+    base = Path(base) if base is not None else repo.parent
+    safefs.remove_tree(base, repo)  # a half-made repo from an interrupted start
+    safefs.copy_tree(template, base, repo, skip=(".git", ".DS_Store", "node_modules"))
     readme = repo / "README.md"
-    if requirement and readme.exists():
-        readme.write_text(with_requirement(readme.read_text(encoding="utf-8"), requirement, title), encoding="utf-8")
+    if requirement and safefs.lexists(base, readme):
+        text = safefs.read_text(base, readme)
+        safefs.write_text(base, readme, with_requirement(text, requirement, title))
 
 
 async def head(cwd: Path | str) -> str:
@@ -125,48 +126,51 @@ async def merge_base(cwd: Path | str, a: str, b: str) -> str:
 OVERLAY_PARTS = ("aidlc/official", "aidlc/knowledge", "tests/enterprise")
 
 
-def _overlay(repo: Path, pack: Path | list[Path] | None) -> None:
+def _overlay(repo: Path, pack: Path | list[Path] | None, base: Path | None = None) -> None:
     """The spec packs a team works by, into a repo that does not have them yet: each part (the official AI-DLC
-    agents, the company's knowledge, its checks) from the first pack that has it."""
+    agents, the company's knowledge, its checks) from the first pack that has it. Links in a pack are left out."""
+    base = Path(base) if base is not None else repo.parent
     packs = [] if pack is None else [pack] if isinstance(pack, Path) else list(pack)
     for rel in OVERLAY_PARTS:
         dst = repo / rel
-        src = next((p / rel for p in packs if (p / rel).is_dir()), None)
-        if src is not None and not dst.exists():
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copytree(src, dst, ignore=shutil.ignore_patterns(".DS_Store"))
+        src = next((p for p in packs if (p / rel).is_dir()), None)
+        if src is not None and not safefs.lexists(base, dst):
+            safefs.copy_tree(src / rel, base, dst, skip=(".DS_Store",), src_base=src)
 
 
 async def create_repo(template: Path, repo: Path, requirement: str, title: str, existing: bool = False,
-                      overlay: Path | list[Path] | None = None, keep_title: bool = False) -> str:
+                      overlay: Path | list[Path] | None = None, keep_title: bool = False, base: Path | None = None) -> str:
     """The run's repository from the demo template (what ``demo/new_target.sh`` does), or, when *existing*, from a
     copy of an existing project the team takes over (its README title is kept); returns the base commit.
-    *keep_title*: a team's starter (a company template with the product's name) keeps its README title too."""
-    if (repo / ".git").exists():
+    *keep_title*: a team's starter (a company template with the product's name) keeps its README title too.
+    *base*: the folder the run's files belong to (the one that holds the app's work folder; by default the repo's
+    parent): nothing below it is reached through a link."""
+    base = Path(base) if base is not None else repo.parent
+    if await asyncio.to_thread(safefs.lexists, base, repo / ".git"):
         rc, out, _ = await git(repo, "rev-parse", "--verify", "-q", "HEAD", ok=None)
         if rc == 0:
             return out.strip()
     await asyncio.to_thread(_fresh_tree, template, repo, requirement,
-                            title if requirement and not existing and not keep_title else None)
-    await asyncio.to_thread(_overlay, repo, overlay)
+                            title if requirement and not existing and not keep_title else None, base)
+    await asyncio.to_thread(_overlay, repo, overlay, base)
     await git(repo, "init", "-q", "-b", "main")
-    with open(repo / ".git" / "config", "a", encoding="utf-8") as fh:
-        fh.write(REPO_CONFIG)
-    (repo / ".git" / "info").mkdir(exist_ok=True)  # shared by every worktree of the repo
-    with open(repo / ".git" / "info" / "exclude", "a", encoding="utf-8") as fh:
-        fh.write("\n".join(p + "\n" for p in HOST_PREFIXES))
+    await asyncio.to_thread(safefs.append_text, base, repo / ".git" / "config", REPO_CONFIG)
+    # info/exclude is shared by every worktree of the repo
+    await asyncio.to_thread(safefs.append_text, base, repo / ".git" / "info" / "exclude", "".join(p + "\n" for p in HOST_PREFIXES))
     await git(repo, "add", "-A")
     await git(repo, "commit", "-q", "-m", f"Take over: {title}" if existing else f"Requirement: {title}")
     return await head(repo)
 
 
-async def add_worktree(repo: Path, path: Path, branch: str, start: str) -> bool:
-    """*branch* (created at *start* if new) checked out at *path*; False when it already was (a restart)."""
-    if (path / ".git").exists():
+async def add_worktree(repo: Path, path: Path, branch: str, start: str, base: Path | None = None) -> bool:
+    """*branch* (created at *start* if new) checked out at *path*; False when it already was (a restart).
+    *base*: as in :func:`create_repo` (by default the folder above ``wt/``): a link on the way to *path*, or at it,
+    is refused (:class:`safefs.UnsafePath`), so its target is neither removed nor written."""
+    base = Path(base) if base is not None else path.parent.parent
+    if await asyncio.to_thread(safefs.lexists, base, path / ".git"):
         return False
-    if path.exists():
-        await asyncio.to_thread(shutil.rmtree, path)  # a leftover folder that is not a worktree
-    path.parent.mkdir(parents=True, exist_ok=True)
+    await asyncio.to_thread(safefs.remove_tree, base, path)  # a leftover folder that is not a worktree
+    await asyncio.to_thread(safefs.make_dirs, base, path.parent)
     rc, _, _ = await git(repo, "worktree", "add", "-q", "-b", branch, str(path), start, ok=None)
     if rc == 0:
         return True
@@ -178,10 +182,9 @@ async def add_worktree(repo: Path, path: Path, branch: str, start: str) -> bool:
 def _count_lines(root: Path, paths: list[str]) -> dict[str, int]:
     out = {}
     for rel in paths[:500]:
-        try:
-            with open(root / rel, "rb") as fh:
-                data = fh.read(2_000_000)
-        except OSError:
+        try:  # a link a role left is not followed: it counts as nothing
+            data = safefs.read_bytes(root, root / rel, limit=2_000_000)
+        except (OSError, ValueError):
             out[rel] = 0
             continue
         out[rel] = 0 if b"\0" in data[:8192] else data.count(b"\n") + (1 if data and not data.endswith(b"\n") else 0)

@@ -11,11 +11,12 @@ each role's task. A card says where it came from; the person can edit or delete 
 from __future__ import annotations
 
 import json
-import os
 import re
 import secrets
 from pathlib import Path
 from typing import Any
+
+from . import safefs
 
 KEEP_TEXT = 300  # characters of one card
 IN_TASK = 20  # the newest cards a task names
@@ -38,8 +39,8 @@ def load(path: Path | str | None) -> list[dict[str, Any]]:
     """The cards in *path*, oldest first. A missing file is an empty list; one that cannot be read raises."""
     if not path:
         return []
-    try:
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    try:  # never through a link: a link here would bring another file's values into every task
+        data = json.loads(safefs.read_text(Path(path).parent.parent, Path(path)))
     except FileNotFoundError:
         return []
     except (OSError, ValueError) as exc:
@@ -67,11 +68,9 @@ def add(path: Path | str, texts: list[str], source: str, today: str) -> tuple[li
         added.append({"id": f"L-{secrets.token_hex(3)}", "text": text, "source": source, "added": today})
     if added:
         cards = (cards + added)[-MAX_CARDS:]
-        target = Path(path)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
-        tmp.write_text(json.dumps({"version": 1, "cards": cards}, ensure_ascii=False, indent=1), encoding="utf-8")
-        os.replace(tmp, target)
+        target = Path(path)  # an unguessable temporary name beside it, renamed into place: a link there is replaced;
+        # the work folder it sits in must be a real folder (a link there, or above the file, is refused)
+        safefs.write_text(target.parent.parent, target, json.dumps({"version": 1, "cards": cards}, ensure_ascii=False, indent=1))
     return added, dup
 
 

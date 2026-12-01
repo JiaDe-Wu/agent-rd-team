@@ -3,7 +3,9 @@ can show it. One site at a time; it stops by itself after half an hour, and when
 
 The site runs in its own session (so it can be stopped as a group), which also means it outlives an app that is killed
 rather than stopped (an update, a reinstall): with *state_file* the site's pid is kept there, and the next start stops
-that one first, so a run deploys on its own port again instead of on a random one.
+that one first, so a run deploys on its own port again instead of on a random one. *state_file* sits in a folder app.json
+declares in ``agentReadOnlyDirs`` (``state/``), so a role session cannot make it name another process; it is written and
+read without following a link.
 
 The entry is the target's ``npm start`` when that is ``node <file>``, else ``backend/server.js``. The server gets
 ``PORT`` and ``HOST=127.0.0.1``; whether it honours them is up to the code the team wrote, so the board waits for an
@@ -27,7 +29,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Callable
 
-from . import sandbox
+from . import safefs, sandbox
 from .constants import NODE_BIN
 
 TTL_S = 30 * 60
@@ -38,7 +40,7 @@ _START_RE = re.compile(r"^node\s+((?:\./)?[\w./-]+\.(?:m?js|cjs))\s*$")
 def entry_of(wt: Path) -> str | None:
     """The server file ``npm start`` runs (``node <file>``), else ``backend/server.js``; None when neither exists."""
     try:
-        scripts = json.loads((wt / "package.json").read_text(encoding="utf-8")).get("scripts") or {}
+        scripts = json.loads(safefs.read_text(wt, wt / "package.json")).get("scripts") or {}
     except (OSError, ValueError, AttributeError):
         scripts = {}
     m = _START_RE.match(str(scripts.get("start") or ""))
@@ -250,12 +252,12 @@ class Site:
         """The running site, for the next app to find (None: nothing running)."""
         if self.state_file is None:
             return
+        folder = self.state_file.parent
         with contextlib.suppress(OSError):
             if rec is None:
-                self.state_file.unlink(missing_ok=True)
+                safefs.unlink(folder, self.state_file)
             else:
-                self.state_file.parent.mkdir(parents=True, exist_ok=True)
-                self.state_file.write_text(json.dumps(rec), encoding="utf-8")
+                safefs.write_text(folder, self.state_file, json.dumps(rec))
 
     async def _reap(self) -> None:
         """Stop the site a previous app left running (its pid is in *state_file*), when that pid is still the node
@@ -263,7 +265,7 @@ class Site:
         if self.state_file is None:
             return
         try:
-            rec = json.loads(self.state_file.read_text(encoding="utf-8"))
+            rec = json.loads(safefs.read_text(self.state_file.parent, self.state_file))
             pid, cwd = int(rec["pid"]), str(rec["cwd"])
         except (OSError, ValueError, KeyError, TypeError):
             return

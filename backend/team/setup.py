@@ -20,15 +20,14 @@ treats a ``409`` (it exists already) as done. Running the plan again does nothin
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
 import os
 import shutil
 import sys
-import tempfile
 from pathlib import Path
 from typing import Any
 
+from . import safefs
 from .constants import APP_NAME, APP_ROOT
 from .gateway import GatewayError
 from .httpkit import AppError
@@ -49,9 +48,9 @@ def member_specs(agents_dir: Path = AGENTS_DIR) -> list[dict[str, str]]:
     ``<display name> · <what it does>``."""
     out = []
     for path in sorted(Path(agents_dir).glob("*.json")):
-        if path.name.startswith("."):
+        if path.name.startswith(".") or path.is_symlink():  # a link in the app's folder is not one of its members
             continue
-        desc = str(json.loads(path.read_text(encoding="utf-8")).get("description") or "")
+        desc = str(json.loads(safefs.read_text(Path(agents_dir), path)).get("description") or "")
         out.append({"name": path.stem, "display_name": (desc.split(" · ")[0] or path.stem)[:60], "description": desc})
     return out
 
@@ -74,22 +73,10 @@ def find_kirocrew_bin() -> str:
     return ""
 
 
-def _write_new(path: Path, text: str) -> bool:
-    """Write *path* only if it is not there; atomically. True when written."""
-    if path.exists():
-        return False
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".setup-", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
-        os.link(tmp, path)  # fails if another writer got there first: never replaces
-        return True
-    except FileExistsError:
-        return False
-    finally:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp)
+def _write_new(base: Path, path: Path, text: str) -> bool:
+    """Write *path* (inside *base*) only if nothing, a link included, is there; atomically, and never through a link
+    on the way. True when written."""
+    return safefs.create_new(base, path, text)
 
 
 class Setup:
@@ -138,7 +125,7 @@ class Setup:
             return ""
 
     def docs(self) -> list[Path]:
-        return sorted(p for p in self.knowledge_dir.rglob("*.md") if p.is_file()) if self.knowledge_dir.is_dir() else []
+        return sorted(p for p in self.knowledge_dir.rglob("*.md") if p.is_file() and not p.is_symlink()) if self.knowledge_dir.is_dir() else []
 
     # ---- what exists -------------------------------------------------------------------------------------- #
 
@@ -229,8 +216,9 @@ class Setup:
         def write() -> tuple[list[str], list[str]]:
             written, kept = [], []
             for s in specs:
-                text = template_text((self.agents_dir / f"{s['name']}.json").read_text(encoding="utf-8"), s["name"], binary)
-                (written if _write_new(self.kiro_agents_dir / f"{s['name']}{TEMPLATE_SUFFIX}.json", text) else kept).append(s["name"])
+                text = template_text(safefs.read_text(self.agents_dir, self.agents_dir / f"{s['name']}.json"), s["name"], binary)
+                (written if _write_new(self.kiro_agents_dir, self.kiro_agents_dir / f"{s['name']}{TEMPLATE_SUFFIX}.json", text)
+                 else kept).append(s["name"])
             return written, kept
 
         written, kept = await asyncio.to_thread(write)
@@ -247,9 +235,9 @@ class Setup:
 
         def copy() -> int:
             n = 0
-            for f in sorted(p for p in self.knowledge_dir.rglob("*") if p.is_file()):
-                target = self.rules_dir / f.relative_to(self.knowledge_dir)
-                n += _write_new(target, f.read_text(encoding="utf-8"))  # a file the person edited is kept
+            for parts, data, _mode in safefs.files(self.knowledge_dir):  # links in the app's folder are left out
+                target = self.rules_dir.joinpath(*parts)
+                n += _write_new(self.rules_dir.parent, target, data.decode("utf-8"))  # kept if the person edited it; a link at the rules folder is refused
             return n
 
         copied = await asyncio.to_thread(copy)

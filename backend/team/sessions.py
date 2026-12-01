@@ -26,14 +26,13 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import re
 import secrets
-import tempfile
 import time
 from pathlib import Path
 from typing import Any, Callable
 
+from . import safefs
 from .gateway import GatewayError
 
 PREFIX = "s-"
@@ -231,7 +230,7 @@ class SessionManager:
 
     def load(self) -> None:
         try:
-            data = json.loads(self.state_file.read_text(encoding="utf-8"))
+            data = json.loads(safefs.read_text(self.state_file.parent, self.state_file))
         except (OSError, ValueError):
             return
         for d in data.get("infos", []):
@@ -243,15 +242,9 @@ class SessionManager:
         self._folders = {k: v for k, v in (data.get("folders") or {}).items() if isinstance(v, dict)}
 
     def _save_now(self) -> None:
-        self.state_file.parent.mkdir(parents=True, exist_ok=True)
         keep = sorted(self._infos.values(), key=lambda i: i.requested)[-400:]
         text = json.dumps({"infos": [i.to_dict() for i in keep], "folders": self._folders}, ensure_ascii=False)
-        fd, tmp = tempfile.mkstemp(dir=self.state_file.parent, prefix=".sessions.")
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, self.state_file)
+        safefs.write_text(self.state_file.parent, self.state_file, text)
 
     async def save(self) -> None:
         if self._dirty:
